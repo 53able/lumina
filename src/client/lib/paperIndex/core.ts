@@ -5,12 +5,15 @@
  * - Embedding は検索用索引（PaperEmbeddingIndex）にだけ置き、全件を画面側へ送り直さない
  */
 import type { Paper } from "../../../shared/schemas/index";
+import type { StoredPaper } from "../../db/schema";
 
 /**
  * 一覧表示用の論文。Embedding 本体の代わりに有無だけを持つ。
  * embedding は optional のため Paper を受け取るコンポーネントにそのまま渡せる。
  */
 export type PaperListItem = Omit<Paper, "embedding"> & {
+  /** 保存時刻（StoredPaper.savedAt） */
+  savedAt?: StoredPaper["savedAt"];
   /** Embedding を持つか（セマンティック検索の対象か） */
   hasEmbedding: boolean;
 };

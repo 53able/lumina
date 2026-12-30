@@ -84,7 +84,8 @@ export const isDbChangeMessage = (value: unknown): value is DbChangeMessage => {
  *
  * bfcache に入っている間や凍結されている間のタブには、別タブの通知が届かないことがある。
  * 復帰したら、取りこぼした変更を反映するため全件を読み直す。
- * 論文は数万件ありうるため全件は読み直さず、復帰時の対象にしない（null）。
+ * 論文は数万件ありうるため全件は読み直さず、ここでは対象にしない（null）。
+ * paperStore が保存時刻の差分だけを読む（Issue #137）。
  */
 const resumeReloadChange = (table: DbChange["table"]): DbChange | null => {
   switch (table) {
@@ -207,13 +208,13 @@ export const subscribeDbChanges = <T extends DbChange["table"]>(
   };
 };
 
-/** タブの復帰時に全件の変更として listener を呼ぶ（読み直し中の復帰は完了後の1回にまとめる） */
-const subscribeResumeReload = <T extends DbChange["table"]>(
-  table: T,
-  listener: (change: Extract<DbChange, { table: T }>) => unknown
-): (() => void) => {
-  const change = resumeReloadChange(table) as Extract<DbChange, { table: T }> | null;
-  if (change === null) return () => {};
+/**
+ * タブの復帰を購読し、読み直しを積み上げない
+ * listener が返した Promise の完了までの復帰は1回にまとめ、完了後に1回だけ呼ぶ。
+ *
+ * @returns 購読の解除関数
+ */
+export const subscribeResumeSerially = (listener: () => unknown): (() => void) => {
   let running = false;
   let pending = false;
   let stopped = false;
@@ -226,7 +227,7 @@ const subscribeResumeReload = <T extends DbChange["table"]>(
     do {
       pending = false;
       try {
-        await listener(change);
+        await listener();
       } catch (error) {
         console.warn("Failed to reload local data after the tab resumed", error);
       }
@@ -240,6 +241,16 @@ const subscribeResumeReload = <T extends DbChange["table"]>(
     stopped = true;
     unsubscribe();
   };
+};
+
+/** タブの復帰時に全件の変更として listener を呼ぶ（読み直し中の復帰は完了後の1回にまとめる） */
+const subscribeResumeReload = <T extends DbChange["table"]>(
+  table: T,
+  listener: (change: Extract<DbChange, { table: T }>) => unknown
+): (() => void) => {
+  const change = resumeReloadChange(table) as Extract<DbChange, { table: T }> | null;
+  if (change === null) return () => {};
+  return subscribeResumeSerially(() => listener(change));
 };
 
 /**

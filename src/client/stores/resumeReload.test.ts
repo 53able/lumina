@@ -5,11 +5,17 @@
  * bfcache・凍結中のタブには別タブの変更通知が届かないことがあるため、
  * bfcache からの復帰（pageshow の persisted）・前面への復帰（visibilitychange）で
  * 要約・いいね/ブックマーク・検索履歴を IndexedDB から読み直す。
+ * 論文は件数が多いため全件は読み直さず、保存時刻の差分だけを読む（Issue #137）。
  * 前面への復帰は背面にいた時間がしきい値以上のときだけ、短時間に続く復帰は1回とみなす。
  * 別タブは同じ IndexedDB に直接書き込み、通知は届かなかったものとして模す。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PaperSummary, SearchHistory, UserInteraction } from "../../shared/schemas/index";
+import type {
+  Paper,
+  PaperSummary,
+  SearchHistory,
+  UserInteraction,
+} from "../../shared/schemas/index";
 import { now } from "../../shared/utils/dateTime";
 import { createLuminaDb, type LuminaDB } from "../db/db";
 import {
@@ -17,7 +23,11 @@ import {
   RESUME_HIDDEN_THRESHOLD_MS,
   subscribeDbChanges,
 } from "../lib/dbChangeChannel";
+import type { PaperIndexClient, PaperIndexLoadHandlers } from "../lib/paperIndex/client";
+import { toPaperListItem } from "../lib/paperIndex/core";
+import { resetPaperStoreForTest } from "../testing/paperStoreTestUtils";
 import { initializeInteractionStore, useInteractionStore } from "./interactionStore";
+import { initializePaperStore, usePaperStore } from "./paperStore";
 import { initializeSearchHistoryStore, useSearchHistoryStore } from "./searchHistoryStore";
 import { initializeSummaryStore, useSummaryStore } from "./summaryStore";
 
@@ -293,5 +303,251 @@ describe("タブの復帰時の読み直し", () => {
     expect(useSummaryStore.getState().summaries).toBe(before.summaries);
     expect(useInteractionStore.getState().interactions).toBe(before.interactions);
     expect(useSearchHistoryStore.getState().histories).toBe(before.histories);
+  });
+});
+
+describe("タブの復帰時の論文の差分読み込み（Issue #137）", () => {
+  let db: LuminaDB;
+  let counter = 0;
+  /** 復帰後に IndexedDB から読んだ論文のID */
+  let readIds: string[] = [];
+
+  const paper = (id: string, overrides: Partial<Paper> = {}): Paper => ({
+    id,
+    title: `Paper ${id}`,
+    abstract: "abstract",
+    authors: ["Author"],
+    categories: ["cs.AI"],
+    publishedAt: new Date("2024-01-01T00:00:00Z"),
+    updatedAt: new Date("2024-01-02T00:00:00Z"),
+    pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
+    arxivUrl: `https://arxiv.org/abs/${id}`,
+    embedding: [1, 0],
+    ...overrides,
+  });
+
+  const listedIds = () => usePaperStore.getState().papers.map((p) => p.id);
+
+  const searchedIds = async () =>
+    (await usePaperStore.getState().searchPapers([1, 0], 0.5, 10_000)).matches.map((m) => m.id);
+
+  /** 読み込みを終えてから、以降に読まれた論文を記録する */
+  const loadAndRecordReads = async () => {
+    await initializePaperStore(db);
+    readIds = [];
+    db.papers.hook("reading", (stored) => {
+      // bulkGet で見つからない ID は undefined で呼ばれる
+      if (stored) readIds.push(stored.id);
+      return stored;
+    });
+  };
+
+  beforeEach(async () => {
+    counter += 1;
+    db = createLuminaDb(`resumeReload-papers-test-${counter}`);
+    mockClock();
+    setVisibility("visible");
+    // 保存時刻を持たない論文（v3 より前の保存）と持つ論文
+    await db.papers.add(paper("2401.00001"));
+    await db.putPapers([paper("2401.00002")]);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    setVisibility("visible");
+    resetPaperStoreForTest();
+    await db.delete();
+  });
+
+  it.each([
+    ["bfcache からの復帰", showFromBfcache],
+    ["しばらく背面にいた後の前面への復帰", () => hideFor(RESUME_HIDDEN_THRESHOLD_MS)],
+  ])("%s で、別タブが保存した論文だけを読んで一覧と検索に反映する", async (_, resume) => {
+    await loadAndRecordReads();
+    await db.putPapers([paper("2401.00003")]);
+
+    resume();
+
+    await vi.waitFor(() => {
+      expect(listedIds()).toContain("2401.00003");
+    });
+    expect(await searchedIds()).toContain("2401.00003");
+    expect(readIds).toEqual(["2401.00003"]);
+  });
+
+  it("別タブが更新した保存済みの論文（保存時刻なし）も反映する", async () => {
+    await loadAndRecordReads();
+    await db.putPapers([paper("2401.00001", { title: "Updated", embedding: [0, 1] })]);
+
+    showFromBfcache();
+
+    await vi.waitFor(() => {
+      expect(usePaperStore.getState().getPaperById("2401.00001")?.title).toBe("Updated");
+    });
+    expect(await searchedIds()).toEqual(["2401.00002"]);
+  });
+
+  it("次の復帰では、前の復帰で読んだ論文を読み直さない", async () => {
+    await loadAndRecordReads();
+    await db.putPapers([paper("2401.00003")]);
+    showFromBfcache();
+    await vi.waitFor(() => {
+      expect(listedIds()).toContain("2401.00003");
+    });
+
+    readIds = [];
+    await db.putPapers([paper("2401.00004")]);
+    elapsed += RESUME_DEDUPE_MS;
+    showFromBfcache();
+
+    await vi.waitFor(() => {
+      expect(listedIds()).toContain("2401.00004");
+    });
+    expect(readIds).toEqual(["2401.00004"]);
+  });
+
+  it("自タブの保存で反映済みの論文は本体を読み直さず、一覧も更新しない", async () => {
+    await loadAndRecordReads();
+    await usePaperStore.getState().addPaper(paper("2401.00003"));
+    const before = usePaperStore.getState().papers;
+    readIds = [];
+    const keyRead = vi.spyOn(db.papers, "where");
+
+    showFromBfcache();
+
+    await vi.waitFor(() => {
+      expect(keyRead).toHaveBeenCalled();
+    });
+    await settle();
+    expect(readIds).toEqual([]);
+    expect(usePaperStore.getState().papers).toBe(before);
+  });
+
+  it("内容が変わらないキャッシュの再保存は、保存時刻を進めない", async () => {
+    await loadAndRecordReads();
+    const before = await db.papers.get("2401.00002");
+
+    await usePaperStore.getState().addPapers([paper("2401.00002")], { source: "cache" });
+
+    expect(await db.papers.get("2401.00002")).toEqual(before);
+  });
+
+  it("自タブの保存より前に別タブが保存した論文は、復帰時に反映する", async () => {
+    await loadAndRecordReads();
+    await db.putPapers([paper("2401.00003")]);
+    await usePaperStore.getState().addPaper(paper("2401.00004"));
+
+    showFromBfcache();
+
+    await vi.waitFor(() => {
+      expect(listedIds()).toContain("2401.00003");
+    });
+  });
+
+  it("1回で読む件数を超える差分は、分けて読んですべて反映する", async () => {
+    await loadAndRecordReads();
+    const added = Array.from({ length: 2001 }, (_, i) =>
+      paper(`2402.${String(i).padStart(5, "0")}`)
+    );
+    await db.putPapers(added);
+    readIds = [];
+
+    showFromBfcache();
+
+    // fake-indexeddb は1件ずつの読み取りが遅いため、待つ時間を延ばす
+    await vi.waitFor(
+      () => {
+        expect(listedIds()).toHaveLength(2003);
+      },
+      { timeout: 10_000 }
+    );
+    expect(readIds).toHaveLength(2001);
+  }, 20_000);
+
+  /** 読み込みの完了を手動で流す索引クライアント */
+  const manualIndexClient = () => {
+    let handlers: PaperIndexLoadHandlers | null = null;
+    return {
+      complete: async () => {
+        const stored = await db.papers.toArray();
+        handlers?.onBatch(stored.map(toPaperListItem), stored.length);
+        return () => handlers?.onLoaded(stored.length);
+      },
+      createIndexClient: (): PaperIndexClient => ({
+        load: (loadHandlers) => {
+          handlers = loadHandlers;
+        },
+        upsert: () => {},
+        search: async () => ({ matches: [], totalMatchCount: 0 }),
+        dispose: () => {},
+      }),
+    };
+  };
+
+  /** 次の bulkGet の結果を、release を呼ぶまで返さない */
+  const holdNextBulkGet = () => {
+    const original = db.papers.bulkGet.bind(db.papers);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const spy = vi.spyOn(db.papers, "bulkGet").mockImplementationOnce((async (ids: string[]) => {
+      const records = await original(ids);
+      await gate;
+      return records;
+    }) as unknown as typeof db.papers.bulkGet);
+    return { spy, release };
+  };
+
+  it("読み込みの途中で復帰した場合は、完了を待ってから、読み込み後に保存された論文を反映する", async () => {
+    const fake = manualIndexClient();
+    const load = initializePaperStore(db, { createIndexClient: fake.createIndexClient });
+    const finish = await fake.complete();
+    await db.putPapers([paper("2401.00003")]);
+
+    showFromBfcache();
+    await settle();
+    expect(listedIds()).not.toContain("2401.00003");
+    finish();
+    await load;
+
+    await vi.waitFor(() => {
+      expect(listedIds()).toContain("2401.00003");
+    });
+  });
+
+  it("本体を読んでいる間に保存された内容を、古い内容で上書きしない", async () => {
+    await loadAndRecordReads();
+    await db.putPapers([paper("2401.00003", { title: "Old" })]);
+    const { spy, release } = holdNextBulkGet();
+
+    showFromBfcache();
+    await vi.waitFor(() => {
+      expect(spy).toHaveBeenCalled();
+    });
+    await usePaperStore.getState().addPaper(paper("2401.00003", { title: "New" }));
+    release();
+    await settle();
+
+    expect(usePaperStore.getState().getPaperById("2401.00003")?.title).toBe("New");
+  });
+
+  it("本体を読んでいる間に読み込みをやり直したら、読んだ内容は反映しない", async () => {
+    const fake = manualIndexClient();
+    const load = initializePaperStore(db, { createIndexClient: fake.createIndexClient });
+    (await fake.complete())();
+    await load;
+    await db.putPapers([paper("2401.00003")]);
+    const { spy, release } = holdNextBulkGet();
+
+    showFromBfcache();
+    await vi.waitFor(() => {
+      expect(spy).toHaveBeenCalled();
+    });
+    void usePaperStore.getState().retryLoad();
+    release();
+    await settle();
+
+    expect(listedIds()).not.toContain("2401.00003");
   });
 });

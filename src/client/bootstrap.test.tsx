@@ -30,7 +30,7 @@ const createDbThatFailsToOpen = async (name: string): Promise<LuminaDB> => {
 
 /**
  * LuminaDB の v1 の DB を作り、別タブの古い接続を模して開いたままにする。
- * versionchange を受けても閉じないため、LuminaDB（v2）の open は blocked になる
+ * versionchange を受けても閉じないため、LuminaDB（より新しい版）の open は blocked になる
  */
 const holdOldVersionConnection = async (name: string): Promise<IDBDatabase> => {
   const v1 = new Dexie(name);
