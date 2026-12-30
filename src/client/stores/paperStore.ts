@@ -109,6 +109,7 @@ let readSavedAt = 0;
 
 /** 復帰時の読み込みで1回に読む件数（Embedding を含むため、大きな差分を一度に読まない） */
 const RESUME_BATCH_SIZE = 2000;
+let resumeBatchSize = RESUME_BATCH_SIZE;
 
 /** 実行中の読み込みの Promise を resolve する（新しい読み込みに置き換えられたときに呼ぶ） */
 let resolveCurrentLoad: (() => void) | null = null;
@@ -448,13 +449,18 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
  *
  * @param db LuminaDBインスタンス
  * @param options createIndexClient: 索引クライアントの生成関数（テスト用。既定は Worker）
+ *   resumeBatchSize: 復帰時の読み込みで1回に読む件数（テスト用）
  * @returns ready または error になったら resolve する（reject しない）
  */
 export const initializePaperStore = (
   db: LuminaDB,
-  options: { createIndexClient?: (db: LuminaDB) => PaperIndexClient } = {}
+  options: {
+    createIndexClient?: (db: LuminaDB) => PaperIndexClient;
+    resumeBatchSize?: number;
+  } = {}
 ): Promise<void> => {
   createIndexClient = options.createIndexClient ?? createDefaultPaperIndexClient;
+  resumeBatchSize = options.resumeBatchSize ?? RESUME_BATCH_SIZE;
   usePaperStore.setState({ papers: [] });
   unsubscribeRemoteChanges?.();
   const unsubscribeChanges = subscribeDbChanges(db, "papers", ({ paperIds }) => {
@@ -532,7 +538,7 @@ const reloadPapersSavedSinceLastRead = async (db: LuminaDB): Promise<void> => {
     await db.papers
       .where("savedAt")
       .above(readSavedAt)
-      .limit(RESUME_BATCH_SIZE)
+      .limit(resumeBatchSize)
       .eachKey((savedAt, cursor) => {
         keys.push({ id: cursor.primaryKey as string, savedAt: savedAt as number });
       });
@@ -549,6 +555,6 @@ const reloadPapersSavedSinceLastRead = async (db: LuminaDB): Promise<void> => {
       records.filter((p): p is StoredPaper => p !== undefined && isNew(p.id, p.savedAt ?? 0))
     );
     readSavedAt = last.savedAt;
-    if (keys.length < RESUME_BATCH_SIZE) return;
+    if (keys.length < resumeBatchSize) return;
   }
 };

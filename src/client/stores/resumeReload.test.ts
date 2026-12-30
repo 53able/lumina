@@ -333,8 +333,8 @@ describe("タブの復帰時の論文の差分読み込み（Issue #137）", () 
     (await usePaperStore.getState().searchPapers([1, 0], 0.5, 10_000)).matches.map((m) => m.id);
 
   /** 読み込みを終えてから、以降に読まれた論文を記録する */
-  const loadAndRecordReads = async () => {
-    await initializePaperStore(db);
+  const loadAndRecordReads = async (options?: { resumeBatchSize: number }) => {
+    await initializePaperStore(db, options);
     readIds = [];
     db.papers.hook("reading", (stored) => {
       // bulkGet で見つからない ID は undefined で呼ばれる
@@ -446,24 +446,20 @@ describe("タブの復帰時の論文の差分読み込み（Issue #137）", () 
   });
 
   it("1回で読む件数を超える差分は、分けて読んですべて反映する", async () => {
-    await loadAndRecordReads();
-    const added = Array.from({ length: 2001 }, (_, i) =>
-      paper(`2402.${String(i).padStart(5, "0")}`)
-    );
+    await loadAndRecordReads({ resumeBatchSize: 2 });
+    const added = Array.from({ length: 5 }, (_, i) => paper(`2402.0000${i}`));
     await db.putPapers(added);
     readIds = [];
+    const batchRead = vi.spyOn(db.papers, "bulkGet");
 
     showFromBfcache();
 
-    // fake-indexeddb は1件ずつの読み取りが遅いため、待つ時間を延ばす
-    await vi.waitFor(
-      () => {
-        expect(listedIds()).toHaveLength(2003);
-      },
-      { timeout: 10_000 }
-    );
-    expect(readIds).toHaveLength(2001);
-  }, 20_000);
+    await vi.waitFor(() => {
+      expect(listedIds()).toHaveLength(7);
+    });
+    expect(readIds).toHaveLength(5);
+    expect(batchRead.mock.calls.map(([ids]) => ids.length)).toEqual([2, 2, 1]);
+  });
 
   it("v2 で保存した論文は、v3 への移行後も一覧に出て検索できる", async () => {
     const name = `resumeReload-upgrade-test-${counter}`;
