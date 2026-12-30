@@ -9,6 +9,7 @@
  * 前面への復帰は背面にいた時間がしきい値以上のときだけ、短時間に続く復帰は1回とみなす。
  * 別タブは同じ IndexedDB に直接書き込み、通知は届かなかったものとして模す。
  */
+import Dexie from "dexie";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Paper,
@@ -463,6 +464,29 @@ describe("タブの復帰時の論文の差分読み込み（Issue #137）", () 
     );
     expect(readIds).toHaveLength(2001);
   }, 20_000);
+
+  it("v2 で保存した論文は、v3 への移行後も一覧に出て検索できる", async () => {
+    const name = `resumeReload-upgrade-test-${counter}`;
+    const legacy = new Dexie(name);
+    legacy.version(2).stores({
+      papers: "id, publishedAt, *categories",
+      paperSummaries: "++, paperId, language, [paperId+language]",
+      searchHistories: "id, createdAt, originalQuery",
+      userInteractions: "id, paperId, type",
+    });
+    await legacy.table("papers").add(paper("2401.00009"));
+    legacy.close();
+    const upgraded = createLuminaDb(name);
+    try {
+      await initializePaperStore(upgraded);
+
+      expect(upgraded.verno).toBe(3);
+      expect(listedIds()).toEqual(["2401.00009"]);
+      expect(await searchedIds()).toEqual(["2401.00009"]);
+    } finally {
+      await upgraded.delete();
+    }
+  });
 
   /** 読み込みの完了を手動で流す索引クライアント */
   const manualIndexClient = () => {
