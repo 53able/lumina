@@ -361,10 +361,121 @@ describe("LuminaDB", () => {
         expect(
           await upgraded.searchHistories.where("originalQuery").equals("強化学習").toArray()
         ).toEqual([history]);
-        expect(upgraded.verno).toBe(2);
+        expect(upgraded.verno).toBe(3);
       } finally {
         await upgraded.delete();
       }
+    });
+
+    it("正常系: v2 で保存した論文は v3 で開いても書き換わらず、以後の保存だけが保存時刻で引ける", async () => {
+      const name = `LuminaDB-upgrade-papers-test-${testDbCounter}`;
+      const paper = (id: string): Paper => ({
+        id,
+        title: `Paper ${id}`,
+        abstract: "abstract",
+        authors: ["Author"],
+        categories: ["cs.AI"],
+        publishedAt: parseISO("2024-01-01T00:00:00Z"),
+        updatedAt: parseISO("2024-01-02T00:00:00Z"),
+        pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
+        arxivUrl: `https://arxiv.org/abs/${id}`,
+        embedding: [0.1, 0.2],
+      });
+      const legacy = new Dexie(name);
+      legacy.version(2).stores({
+        papers: "id, publishedAt, *categories",
+        paperSummaries: "++, paperId, language, [paperId+language]",
+        searchHistories: "id, createdAt, originalQuery",
+        userInteractions: "id, paperId, type",
+      });
+      await legacy.table("papers").add(paper("2401.00001"));
+      legacy.close();
+
+      const upgraded = createLuminaDb(name);
+      try {
+        expect(await upgraded.papers.toArray()).toEqual([paper("2401.00001")]);
+        expect(await upgraded.papers.where("savedAt").above(0).count()).toBe(0);
+
+        await upgraded.putPapers([paper("2401.00002")]);
+        expect(await upgraded.papers.where("savedAt").above(0).primaryKeys()).toEqual([
+          "2401.00002",
+        ]);
+        expect(await upgraded.papers.where("categories").equals("cs.AI").count()).toBe(2);
+      } finally {
+        await upgraded.delete();
+      }
+    });
+  });
+
+  describe("前の版への切り戻し", () => {
+    it("正常系: v3 の DB は v2 の定義でも開いて読み書きでき、v3 で開き直しても失われない", async () => {
+      const name = `LuminaDB-rollback-test-${testDbCounter}`;
+      const paper = (id: string): Paper => ({
+        id,
+        title: `Paper ${id}`,
+        abstract: "abstract",
+        authors: ["Author"],
+        categories: ["cs.AI"],
+        publishedAt: parseISO("2024-01-01T00:00:00Z"),
+        updatedAt: parseISO("2024-01-02T00:00:00Z"),
+        pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
+        arxivUrl: `https://arxiv.org/abs/${id}`,
+      });
+      const current = createLuminaDb(name);
+      await current.putPapers([paper("2401.00001")]);
+      current.close();
+
+      const previous = new Dexie(name);
+      previous.version(2).stores({
+        papers: "id, publishedAt, *categories",
+        paperSummaries: "++, paperId, language, [paperId+language]",
+        searchHistories: "id, createdAt, originalQuery",
+        userInteractions: "id, paperId, type",
+      });
+      await previous.table("papers").add(paper("2401.00002"));
+      expect(await previous.table("papers").orderBy("publishedAt").count()).toBe(2);
+      previous.close();
+
+      const reopened = createLuminaDb(name);
+      try {
+        expect(await reopened.papers.count()).toBe(2);
+        expect(await reopened.papers.where("savedAt").above(0).primaryKeys()).toEqual([
+          "2401.00001",
+        ]);
+      } finally {
+        await reopened.delete();
+      }
+    });
+  });
+
+  describe("論文の保存時刻", () => {
+    const paper = (id: string): Paper => ({
+      id,
+      title: `Paper ${id}`,
+      abstract: "abstract",
+      authors: ["Author"],
+      categories: ["cs.AI"],
+      publishedAt: parseISO("2024-01-01T00:00:00Z"),
+      updatedAt: parseISO("2024-01-02T00:00:00Z"),
+      pdfUrl: `https://arxiv.org/pdf/${id}.pdf`,
+      arxivUrl: `https://arxiv.org/abs/${id}`,
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("正常系: 1件ずつ異なる値を付け、端末の時計が戻っても増え続ける", async () => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(2_000);
+      const first = await luminaDb.putPapers([paper("2401.00001"), paper("2401.00002")]);
+      clock.mockReturnValue(1_000);
+      const second = await luminaDb.putPapers([paper("2401.00001")]);
+
+      expect([...first, ...second].map((p) => p.savedAt)).toEqual([2_000, 2_001, 2_002]);
+      expect(await luminaDb.papers.orderBy("savedAt").primaryKeys()).toEqual([
+        "2401.00002",
+        "2401.00001",
+      ]);
     });
   });
 });

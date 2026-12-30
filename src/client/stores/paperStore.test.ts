@@ -443,7 +443,11 @@ describe("paperStore", () => {
         .getState()
         .savePaperAffiliationEvidence(current.id, current.authors, current.updatedAt, evidence);
 
-      const expected = { ...current, paperAffiliationEvidence: evidence };
+      const expected = {
+        ...current,
+        paperAffiliationEvidence: evidence,
+        savedAt: expect.any(Number),
+      };
       expect(await mockDb.papers.get(current.id)).toEqual(expected);
       expect(onUpsert).toHaveBeenCalledWith([expected]);
       expect(usePaperStore.getState().getPaperById(current.id)?.paperAffiliationEvidence).toEqual(
@@ -589,6 +593,7 @@ describe("paperStore", () => {
       expect(await mockDb.papers.get(current.id)).toEqual({
         ...current,
         authorAffiliations: [["Google"], []],
+        savedAt: expect.any(Number),
       });
       await initializePaperStore(mockDb);
       expect(usePaperStore.getState().papers[0]?.authorAffiliations).toEqual([["Google"], []]);

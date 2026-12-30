@@ -3,7 +3,13 @@ import { devtools } from "zustand/middleware";
 import type { Paper } from "../../shared/schemas/index";
 import { isValidAuthorAffiliations } from "../../shared/utils/authorAffiliations";
 import type { LuminaDB } from "../db/db";
-import { notifyDbChange, reloadUnlessChanged, subscribeDbChanges } from "../lib/dbChangeChannel";
+import type { StoredPaper } from "../db/schema";
+import {
+  notifyDbChange,
+  reloadUnlessChanged,
+  subscribeDbChanges,
+  subscribeResumeSerially,
+} from "../lib/dbChangeChannel";
 import {
   createDefaultPaperIndexClient,
   type PaperIndexClient,
@@ -94,6 +100,17 @@ const BATCH_FLUSH_INTERVAL_MS = 300;
 /** 読み込みの世代（再試行で古い読み込みの結果を採用しないため） */
 let loadGeneration = 0;
 
+/**
+ * この保存時刻までの論文は、IndexedDB から読んで一覧と索引に反映済み（Issue #137）
+ * 全件の読み込みと復帰時の読み込みでだけ進める（自タブの保存や別タブの通知では、
+ * その前の保存を受け取り損ねていないと言えないため）。
+ */
+let readSavedAt = 0;
+
+/** 復帰時の読み込みで1回に読む件数（Embedding を含むため、大きな差分を一度に読まない） */
+const RESUME_BATCH_SIZE = 2000;
+let resumeBatchSize = RESUME_BATCH_SIZE;
+
 /** 実行中の読み込みの Promise を resolve する（新しい読み込みに置き換えられたときに呼ぶ） */
 let resolveCurrentLoad: (() => void) | null = null;
 
@@ -139,13 +156,12 @@ export const whenPapersReady = (): Promise<void> =>
 const sameAuthors = (left: string[], right: string[]): boolean =>
   left.length === right.length && left.every((author, index) => author === right[index]);
 
-const mergeStoredPapers = async (
-  db: LuminaDB,
+const mergeStoredPapers = (
+  existing: (StoredPaper | undefined)[],
   papers: Paper[],
   source?: "cache"
-): Promise<Paper[]> => {
-  const existing = await db.papers.bulkGet(papers.map((paper) => paper.id));
-  return papers.map((incoming, index) => {
+): Paper[] =>
+  papers.map((incoming, index) => {
     const paper = toStoredPaper(incoming);
     const current = existing[index];
     const validIncoming = isValidAuthorAffiliations(paper.authors, paper.authorAffiliations);
@@ -185,7 +201,6 @@ const mergeStoredPapers = async (
     }
     return paper;
   });
-};
 
 /**
  * paperStore - 論文データの管理
@@ -201,7 +216,7 @@ export const usePaperStore = create<PaperStore>()(
        * 不変条件: 索引への反映（upsert の送信）は一覧の更新より前に行う
        * （一覧の更新で再計算した検索が、更新後の索引を参照するため）。
        */
-      const publishPapers = (db: LuminaDB, stored: Paper[]) => {
+      const publishPapers = (db: LuminaDB, stored: StoredPaper[]) => {
         get()._index?.upsert(stored);
         set((state) => ({ papers: mergePapersDesc(state.papers, stored.map(toPaperListItem)) }));
         notifyDbChange(db, { table: "papers", paperIds: stored.map((p) => p.id) });
@@ -216,9 +231,13 @@ export const usePaperStore = create<PaperStore>()(
 
         // 保存済み Embedding の読み取りと保存を1つのトランザクションで行う（間に入った補完を上書きしない）
         const stored = await db.transaction("rw", db.papers, async () => {
-          const merged = await mergeStoredPapers(db, papers, source);
-          await db.papers.bulkPut(merged);
-          return merged;
+          const existing = await db.papers.bulkGet(papers.map((paper) => paper.id));
+          const merged = mergeStoredPapers(existing, papers, source);
+          // 保存済みのまま変わらない論文（キャッシュの再利用）は書き直さない
+          // （保存時刻が進むと、他のタブが復帰時に読み直すため）
+          const unchanged = existing.filter((current, i) => current && current === merged[i]);
+          const written = await db.putPapers(merged.filter((paper, i) => paper !== existing[i]));
+          return [...(unchanged as StoredPaper[]), ...written];
         });
         publishPapers(db, stored);
       };
@@ -253,8 +272,7 @@ export const usePaperStore = create<PaperStore>()(
               }
               return { ...paper, embedding: update.embedding };
             });
-            await db.papers.bulkPut(merged);
-            return merged;
+            return db.putPapers(merged);
           });
           publishPapers(db, stored);
         },
@@ -272,9 +290,7 @@ export const usePaperStore = create<PaperStore>()(
             ) {
               throw new Error(`Affiliation source changed or paper deleted: ${id}`);
             }
-            const paper = { ...current, paperAffiliationEvidence: evidence };
-            await db.papers.put(paper);
-            return [paper];
+            return db.putPapers([{ ...current, paperAffiliationEvidence: evidence }]);
           });
           publishPapers(db, stored);
         },
@@ -329,6 +345,7 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
   const isCurrent = () => generation === loadGeneration;
 
   usePaperStore.getState()._index?.dispose();
+  readSavedAt = 0;
   usePaperStore.setState({
     _db: db,
     _index: null,
@@ -347,6 +364,8 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
     let lastFlushAt = 0;
     let hasFlushed = false;
+    /** 読み込んだ論文の保存時刻の最大値（全件を1つのトランザクションで読むため、これ以下は読み漏れがない） */
+    let loadedSavedAt = 0;
 
     const flush = () => {
       if (flushTimer !== null) {
@@ -393,6 +412,7 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
       },
       onBatch: (papers, loadedCount) => {
         if (!isCurrent()) return;
+        for (const paper of papers) loadedSavedAt = Math.max(loadedSavedAt, paper.savedAt ?? 0);
         pending = pending.concat(papers);
         pendingLoadedCount = loadedCount;
         const elapsed = Date.now() - lastFlushAt;
@@ -406,6 +426,7 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
         pendingLoadedCount = loadedCount;
         flush();
         if (!isCurrent()) return;
+        readSavedAt = loadedSavedAt;
         usePaperStore.setState({
           loadStatus: "ready",
           isLoading: false,
@@ -428,20 +449,31 @@ const startPaperLoad = (db: LuminaDB): Promise<void> => {
  *
  * @param db LuminaDBインスタンス
  * @param options createIndexClient: 索引クライアントの生成関数（テスト用。既定は Worker）
+ *   resumeBatchSize: 復帰時の読み込みで1回に読む件数（テスト用）
  * @returns ready または error になったら resolve する（reject しない）
  */
 export const initializePaperStore = (
   db: LuminaDB,
-  options: { createIndexClient?: (db: LuminaDB) => PaperIndexClient } = {}
+  options: {
+    createIndexClient?: (db: LuminaDB) => PaperIndexClient;
+    resumeBatchSize?: number;
+  } = {}
 ): Promise<void> => {
   createIndexClient = options.createIndexClient ?? createDefaultPaperIndexClient;
+  resumeBatchSize = options.resumeBatchSize ?? RESUME_BATCH_SIZE;
   usePaperStore.setState({ papers: [] });
   unsubscribeRemoteChanges?.();
-  unsubscribeRemoteChanges = subscribeDbChanges(db, "papers", ({ paperIds }) => {
+  const unsubscribeChanges = subscribeDbChanges(db, "papers", ({ paperIds }) => {
     reloadPapers(db, paperIds).catch((error: unknown) => {
       console.warn("Failed to reload papers changed in another tab", error);
     });
   });
+  // bfcache・凍結中は通知が届かないことがあるため、復帰時に保存時刻の差分を読む
+  const unsubscribeResume = subscribeResumeSerially(() => reloadPapersSavedSinceLastRead(db));
+  unsubscribeRemoteChanges = () => {
+    unsubscribeChanges();
+    unsubscribeResume();
+  };
   return startPaperLoad(db);
 };
 
@@ -468,13 +500,61 @@ const reloadPapers = async (db: LuminaDB, paperIds: string[]): Promise<void> => 
     () => usePaperStore.getState().papers,
     async () =>
       (await db.papers.bulkGet(paperIds)).filter((paper): paper is Paper => paper !== undefined),
-    (stored) => {
-      if (stored.length === 0) return;
-      // savePapers と同じく、索引への反映は一覧の更新より前に行う
-      usePaperStore.getState()._index?.upsert(stored);
-      usePaperStore.setState((state) => ({
-        papers: mergePapersDesc(state.papers, stored.map(toPaperListItem)),
-      }));
-    }
+    applyReadPapers
   );
+};
+
+/** IndexedDB から読み直した論文を索引・一覧へ反映する */
+const applyReadPapers = (stored: StoredPaper[]): void => {
+  if (stored.length === 0) return;
+  // savePapers と同じく、索引への反映は一覧の更新より前に行う
+  usePaperStore.getState()._index?.upsert(stored);
+  usePaperStore.setState((state) => ({
+    papers: mergePapersDesc(state.papers, stored.map(toPaperListItem)),
+  }));
+};
+
+/**
+ * 最後に読んだ保存時刻より後に保存された論文を読み、索引・一覧へ反映する（Issue #137）
+ *
+ * 読み込み中の復帰は全件の準備完了を待つ。読み込みに失敗している間は反映しない。
+ * 先に索引のキー（保存時刻と ID）だけを読み、一覧に無いか一覧より新しい論文だけ本体を読む
+ * （自タブの保存や通知で反映済みの論文は、Embedding を含む本体を読み直さない）。
+ */
+const reloadPapersSavedSinceLastRead = async (db: LuminaDB): Promise<void> => {
+  try {
+    await whenPapersReady();
+  } catch {
+    return;
+  }
+  const generation = loadGeneration;
+  /** 一覧に反映済みの内容より新しいかを判定する関数（呼んだ時点の一覧で判定する） */
+  const newerThanListed = () => {
+    const listed = new Map(usePaperStore.getState().papers.map((p) => [p.id, p.savedAt ?? 0]));
+    return (id: string, savedAt: number) => (listed.get(id) ?? -1) < savedAt;
+  };
+  for (;;) {
+    const keys: { id: string; savedAt: number }[] = [];
+    await db.papers
+      .where("savedAt")
+      .above(readSavedAt)
+      .limit(resumeBatchSize)
+      .eachKey((savedAt, cursor) => {
+        keys.push({ id: cursor.primaryKey as string, savedAt: savedAt as number });
+      });
+    const last = keys.at(-1);
+    if (!last) return;
+    const isNewKey = newerThanListed();
+    const ids = keys.filter((key) => isNewKey(key.id, key.savedAt)).map((key) => key.id);
+    const records = ids.length > 0 ? await db.papers.bulkGet(ids) : [];
+    // 読み込みがやり直された場合は、そちらで全件が読まれる
+    if (generation !== loadGeneration) return;
+    // 本体を読んでいる間の保存を、古い内容で上書きしない
+    const isNew = newerThanListed();
+    applyReadPapers(
+      records.filter((p): p is StoredPaper => p !== undefined && isNew(p.id, p.savedAt ?? 0))
+    );
+    readSavedAt = last.savedAt;
+    if (keys.length < resumeBatchSize) return;
+  }
 };
