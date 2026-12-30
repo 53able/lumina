@@ -10,9 +10,26 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <style>
+      /* 起動中の表示。速い起動でちらつかないよう、0.3秒たってから見せる（Issue #129） */
+      .boot-loading {
+        margin: 0;
+        padding: 4rem 1rem;
+        text-align: center;
+        font-family: system-ui, sans-serif;
+        visibility: hidden;
+        animation: boot-loading-show 0s linear 0.3s forwards;
+      }
+      @keyframes boot-loading-show {
+        to {
+          visibility: visible;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <!-- React の最初の描画（アプリ・待機中の表示・エラー画面）で置き換わる。JS の読み込み中も出るよう静的に書く -->
+    <div id="root"><p class="boot-loading">Lumina を読み込んでいます…</p></div>
     <script type="module" src="/src/client/main.tsx"></script>
   </body>
 </html>
