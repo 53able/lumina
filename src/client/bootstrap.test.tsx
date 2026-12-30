@@ -4,6 +4,8 @@
  * 起動時のローカルデータ初期化に失敗したとき、白い画面で止まらずエラー画面を出すことを検証する（Issue #87）
  * DB の upgrade が他のタブに妨げられたとき・初期化が終わらないときに待機中の表示を出すことも検証する（Issue #110）
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import Dexie from "dexie";
 import type { Root } from "react-dom/client";
@@ -67,6 +69,20 @@ const SLOW_HEADING = { level: 1, name: "Lumina の起動に時間がかかって
 const SITE_DATA_DELETION = /サイトのデータを削除/;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const BOOT_LOADING_TEXT = "Lumina を読み込んでいます";
+
+const readIndexHtml = (): Document =>
+  new DOMParser().parseFromString(
+    readFileSync(resolve(import.meta.dirname, "../../index.html"), "utf8"),
+    "text/html"
+  );
+
+/** 本番と同じ状態から始めるため、index.html の #root の中身を置く */
+const putStaticShell = (element: HTMLElement) => {
+  element.innerHTML = readIndexHtml().getElementById("root")?.innerHTML ?? "";
+  expect(element.textContent).toContain(BOOT_LOADING_TEXT);
+};
 
 describe("bootstrapApp", () => {
   let rootElement: HTMLDivElement;
@@ -296,6 +312,64 @@ describe("bootstrapApp", () => {
     expect(screen.queryByRole("status")).toBeNull();
     expect(document.title).toBe("起動エラー - Lumina");
     expect(rootElement.textContent).toMatch(SITE_DATA_DELETION);
+  });
+
+  // jsdom はアニメーションを実行しないため、遅延表示の指定そのものを確かめる
+  it("index.html の起動中表示は 0.3 秒後に見えるようにする（Issue #129）", () => {
+    const style = readIndexHtml().querySelector("style")?.textContent ?? "";
+
+    expect(style).toMatch(/visibility:\s*hidden/);
+    expect(style).toMatch(/animation:\s*boot-loading-show 0s linear 0\.3s forwards/);
+    expect(style).toMatch(/@keyframes boot-loading-show\s*{\s*to\s*{\s*visibility:\s*visible/);
+  });
+
+  // ライブリージョンは中身が現れる前からある必要があるため、非表示になる要素の外側に置く
+  it("index.html の起動中表示は、表示される前からある status の中に置く（Issue #129）", () => {
+    const status = readIndexHtml().querySelector('#root [role="status"]');
+
+    expect(status).not.toBeNull();
+    expect(status?.closest(".boot-loading")).toBeNull();
+    expect(status?.querySelector(".boot-loading")?.textContent).toContain(BOOT_LOADING_TEXT);
+  });
+
+  it("初期化が終わるまで index.html の起動中表示を残し、アプリの描画で置き換える（Issue #129）", async () => {
+    putStaticShell(rootElement);
+    db = new LuminaDB(uniqueDbName());
+    let finishRead: (value: never[]) => void = () => {};
+    vi.spyOn(db.userInteractions, "toArray").mockReturnValue(
+      new Promise<never[]>((resolve) => {
+        finishRead = resolve;
+      }) as unknown as ReturnType<typeof db.userInteractions.toArray>
+    );
+
+    const pending = bootstrapApp(rootElement, { db, reload: vi.fn() });
+    await act(() => wait(50));
+    expect(rootElement.textContent).toContain(BOOT_LOADING_TEXT);
+
+    finishRead([]);
+    root = await pending;
+
+    expect(await within(rootElement).findByRole("banner")).toBeInTheDocument();
+    expect(rootElement.textContent).not.toContain(BOOT_LOADING_TEXT);
+  });
+
+  it("待機中の表示は index.html の起動中表示を置き換える（Issue #129）", async () => {
+    putStaticShell(rootElement);
+    db = new LuminaDB(uniqueDbName());
+    let finishRead: (value: never[]) => void = () => {};
+    vi.spyOn(db.userInteractions, "toArray").mockReturnValue(
+      new Promise<never[]>((resolve) => {
+        finishRead = resolve;
+      }) as unknown as ReturnType<typeof db.userInteractions.toArray>
+    );
+
+    const pending = bootstrapApp(rootElement, { db, reload: vi.fn(), slowInitMs: 10 });
+
+    expect(await screen.findByRole("heading", SLOW_HEADING)).toBeInTheDocument();
+    expect(rootElement.textContent).not.toContain(BOOT_LOADING_TEXT);
+
+    finishRead([]);
+    root = await pending;
   });
 
   it("時間切れより前に初期化が終わったら、後から待機中の表示に切り替えない（Issue #110）", async () => {

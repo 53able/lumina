@@ -30,7 +30,10 @@ const queryClient = new QueryClient({
   },
 });
 
-/** 初期化がこの時間で終わらなければ、待機中の表示に切り替える */
+/**
+ * 初期化がこの時間で終わらなければ、待機中の表示に切り替える。
+ * 時間がたっただけでは失敗が確定しないため、エラー画面には切り替えない（Issue #129）
+ */
 const SLOW_INIT_MS = 10_000;
 
 const INIT_SCREEN_TITLES: Record<InitScreenReason, string> = {
@@ -55,8 +58,12 @@ interface BootstrapOptions {
  * 保存済み論文は Web Worker で段階的に読み込み、全件の完了を待たずに描画する（Issue #65）。
  * 論文の読み込み失敗はエラー画面にせず、画面内の読み込み状態（再試行）で示す。
  *
+ * 最初の描画までは index.html の静的な起動中表示が出る（Issue #129）。
  * 他のタブの接続が DB の upgrade を妨げている（blocked）ときや、初期化が一定時間で終わらないときは、
- * 白い画面のまま待たずに理由と復旧方法を表示する。初期化が終われば、その時点でアプリに切り替える（Issue #110）。
+ * 理由と復旧方法を表示する。初期化が終われば、その時点でアプリに切り替える（Issue #110）。
+ *
+ * blocked を購読するのはこのスレッドの接続だけ。論文読み込みの Worker より先にこのスレッドが DB を開くため、
+ * Worker からは通知しない（Issue #129）。
  * 起動後に他のタブが DB を更新しようとしたら（versionchange）、このタブの接続を閉じて再読み込みを促す。
  */
 export const bootstrapApp = async (
@@ -92,7 +99,9 @@ export const bootstrapApp = async (
   // アプリ起動前に Web Crypto を先にウォームアップしてから IndexedDB 初期化（リロード直後の検索で復号失敗しないよう）
   await warmupCrypto().catch(() => {});
 
-  // 待たない（失敗しても reject せず paperStore の loadStatus に残る）
+  // 待たない（失敗しても reject せず paperStore の loadStatus に残る）。
+  // Worker はスクリプトの読み込み後に DB を開くので、下のストア初期化の open が先に要求され、blocked はこのスレッドに届く。
+  // ここから下の初期化までの間に await を挟むと、この順序が崩れうる（Issue #129）
   void initializePaperStore(db);
 
   try {
