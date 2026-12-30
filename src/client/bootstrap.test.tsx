@@ -323,6 +323,15 @@ describe("bootstrapApp", () => {
     expect(style).toMatch(/@keyframes boot-loading-show\s*{\s*to\s*{\s*visibility:\s*visible/);
   });
 
+  // ライブリージョンは中身が現れる前からある必要があるため、非表示になる要素の外側に置く
+  it("index.html の起動中表示は、表示される前からある status の中に置く（Issue #129）", () => {
+    const status = readIndexHtml().querySelector('#root [role="status"]');
+
+    expect(status).not.toBeNull();
+    expect(status?.closest(".boot-loading")).toBeNull();
+    expect(status?.querySelector(".boot-loading")?.textContent).toContain(BOOT_LOADING_TEXT);
+  });
+
   it("初期化が終わるまで index.html の起動中表示を残し、アプリの描画で置き換える（Issue #129）", async () => {
     putStaticShell(rootElement);
     db = new LuminaDB(uniqueDbName());

@@ -28,8 +28,11 @@
     </style>
   </head>
   <body>
-    <!-- React の最初の描画（アプリ・待機中の表示・エラー画面）で置き換わる。JS の読み込み中も出るよう静的に書く -->
-    <div id="root"><p class="boot-loading">Lumina を読み込んでいます…</p></div>
+    <!--
+      React の最初の描画（アプリ・待機中の表示・エラー画面）で置き換わる。JS の読み込み中も出るよう静的に書く。
+      p は 0.3 秒後まで読み上げ対象外なので、出現を支援技術に伝える status はその外側に置く
+    -->
+    <div id="root"><div role="status"><p class="boot-loading">Lumina を読み込んでいます…</p></div></div>
     <script type="module" src="/src/client/main.tsx"></script>
   </body>
 </html>
